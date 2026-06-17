@@ -1,0 +1,77 @@
+#include <Wire.h>
+#include <Adafruit_BMP280.h>
+#define ANALOG_GAS_PIN 34 // Вывод АЦП для датчика MQ-2
+const int WINDOW_SIZE = 16; // Размер окна фильтрации скользящего среднего
+// Структура для хранения сырых и отфильтрованных данных
+struct SensorData {
+    float temperature;
+    float pressure;
+    int rawGas;
+    int filteredGas;
+} currentData;
+Adafruit_BMP280 bmp; // Создание экземпляра класса датчика BMP280
+// Прототип потоковой задачи для FreeRTOS
+void Task_SensorsProcessing(void *pvParameters);
+void setup() {
+    Serial.begin(115200);
+    // Инициализация аппаратной шины I2C на выводах 21 и 22
+    Wire.begin(21, 22);
+    // Проверка физического подключения датчика по адресу 0x76
+    if (!bmp.begin(0x76)) {
+        Serial.println("Критическая ошибка: Датчик BMP280 не обнару-жен шиной I2C!");
+        while (1); // Блокировка выполнения при аппаратной ошибке
+    }
+    // Настройка параметров датчика давления для учебных целей
+    bmp.setSampling(Adafruit_BMP280::MODE_NORMAL, /* Режим работы */
+    Adafruit_BMP280::SAMPLING_X2, /* Оверсэмплинг температуры */
+    Adafruit_BMP280::SAMPLING_X16, /* Оверсэмплинг давления */
+    Adafruit_BMP280::FILTER_X16, /* Внутренний фильтр датчика */
+    Adafruit_BMP280::STANDBY_MS_500); /* Время ожидания */
+    // Настройка разрядности АЦП на 12 бит (0...4095)
+    analogReadResolution(12);
+    // Создание изолированной задачи FreeRTOS на Ядре 1
+    xTaskCreatePinnedToCore(
+        Task_SensorsProcessing, // Функция, реализующая задачу
+        "Sensors_Task", // Текстовое имя задачи
+        4096, // Выделенный стек в словах (4 Кб)
+        NULL, // Параметры, передаваемые в задачу
+        2, // Приоритет задачи (выше, чем у фонового idle)
+        NULL, // Дескриптор задачи
+        1 // Привязка к аппаратному ядру (Core 1)
+    );
+    Serial.println("Планировщик FreeRTOS успешно инициализировал Sensors_Task.");
+}
+void loop() {
+    // Согласно концепции FreeRTOS, основной поток loop разгружен
+    // и может быть использован для демонстрации параллельных про-цессов
+    vTaskDelay(pdMS_TO_TICKS(5000));
+}
+// Реализация бесконечной задачи обработки датчиков
+void Task_SensorsProcessing(void *pvParameters) {
+    (void) pvParameters; // Предотвращение предупреждения компилято-ра об неиспользуемом аргументе
+    // Локальные переменные фильтра скользящего среднего
+    int buffer[WINDOW_SIZE] = {0};
+    int insertIndex = 0;
+    long bufferSum = 0;
+    for (;;) {
+        // 1. Чтение данных с цифровой шины I2C
+        currentData.temperature = bmp.readTemperature();
+        // Перевод паскалей в миллиметры ртутного столба (1 Па = 0.00750062 мм рт. ст.)
+        currentData.pressure = bmp.readPressure() * 0.00750062;
+        // 2. Чтение аналогового значения (Сырые данные АЦП)
+        currentData.rawGas = analogRead(ANALOG_GAS_PIN);
+        // 3. Математическая обработка: Реализация алгоритма фильтра
+        bufferSum = bufferSum - buffer[insertIndex]; // Вычитаем са-мое старое значение из суммы
+        buffer[insertIndex] = currentData.rawGas; // Записываем но-вое значение в буфер
+        bufferSum = bufferSum + buffer[insertIndex]; // Добавляем новое значение к общей сумме
+        insertIndex = (insertIndex + 1) % WINDOW_SIZE; // Сдвигаем индекс по кольцу
+        currentData.filteredGas = bufferSum / WINDOW_SIZE; // Нахо-дим среднее значение
+        // 4. Форматированный вывод результатов в последовательный порт
+        Serial.print("TEMP_C:"); Seri-al.print(currentData.temperature); Serial.print(",");
+        Serial.print("PRESS_MMHG:"); Seri-al.print(currentData.pressure); Serial.print(",");
+        Serial.print("GAS_RAW:"); Serial.print(currentData.rawGas); Serial.print(",");
+        Serial.print("GAS_FILTERED:"); Seri-al.println(currentData.filteredGas);
+        // Блокировка задачи на 100 мс для передачи квантов времени ОС FreeRTOS
+        vTaskDelay(pdMS_TO_TICKS(100));
+    }
+}
