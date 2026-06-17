@@ -1,0 +1,124 @@
+#include <PubSubClient.h>
+// Сетевые настройки (заполняются в соответствии с выданным вариан-том)
+const char* ssid = "IRNITU_LAB_IOT";
+const char* password = "X__LAB_PASSWORD__X";
+const char* mqtt_server = "192.168.1.100"; // IP-адрес брокера Mos-quitto
+const int mqtt_port = 1883;
+const char* mqtt_user = "esp32_stand_1";
+const char* mqtt_pass = "secure_vkr_pass";
+// Глобальные объекты сетевого стека
+WiFiClient espClient;
+PubSubClient client(espClient);
+
+// Внешние переменные из прошлых ЛР (для интеграции)
+extern int filteredGas; 
+extern float temperature;
+extern bool currentRelayState;
+// Прототипы функций сетевого обмена
+void Task_NetworkRouting(void *pvParameters);
+void mqttCallback(char* topic, byte* payload, unsigned int length);
+void reconnectMQTT();
+void setup() {
+    Serial.begin(115200);
+    // Настройка подключения к Wi-Fi
+    WiFi.mode(WIFI_STA);
+    WiFi.begin(ssid, password);
+    // Настройка параметров MQTT-клиента
+    client.setServer(mqtt_server, mqtt_port);
+    client.setCallback(mqttCallback); // Регистрация функции обра-ботки входящих команд
+    // Создание сетевой задачи на Ядре 0 (Core 0)
+    xTaskCreatePinnedToCore(
+        Task_NetworkRouting,     // Функция задачи
+        "Network_Task",          // Имя задачи
+        8192,                    // Увеличенный размер стека под се-тевые буферы (8 Кб)
+        NULL,                    // Параметры
+        1,                       // Приоритет задачи
+        NULL,                    // Дескриптор
+        0                        // Жесткая привязка к Ядру 0 (Core 0)
+    );
+}
+
+void loop() {
+    // Основной цикл loop свободен
+    vTaskDelay(pdMS_TO_TICKS(1000));
+}
+// Реализация сетевой задачи на Ядре 0
+void Task_NetworkRouting(void *pvParameters) {
+    (void) pvParameters;
+    unsigned long lastPublishTime = 0;
+    const unsigned long publishInterval = 2000; // Интервал публика-ции телеметрии - 2 секунды
+    for (;;) {
+        // 1. Контроль физического соединения Wi-Fi
+        if (WiFi.status() != WL_CONNECTED) {
+            Serial.println("Wi-Fi соединение разорвано! Ожидание восстановления...");
+            vTaskDelay(pdMS_TO_TICKS(2000));
+            continue;
+        }
+        // 2. Контроль логической сессии MQTT брокера
+        if (!client.connected()) {
+            reconnectMQTT();
+        }
+        // 3. Поддержание стека MQTT обработки входящих пакетов
+        client.loop();
+        // 4. Периодическая отправка телеметрии по таймеру
+        if (millis() - lastPublishTime > publishInterval) {
+            lastPublishTime = millis();
+            // Буферы для упаковки текстовых сообщений
+            char tempStr[8];
+            char gasStr[8];
+            dtostrf(temperature, 4, 2, tempStr); // Перевод float в string
+            itoa(filteredGas, gasStr, 10);        // Перевод int в string
+            // Публикация в брокер с уровнем QoS 0 (телеметрия)
+            client.publish("vkr/smart_home/sensors/temp", tempStr);
+            client.publish("vkr/smart_home/sensors/gas", gasStr);
+            Serial.printf("Сетевой обмен: Данные отправлены в бро-кер. Temp: %s, Gas: %s\n", tempStr, gasStr);
+        }
+        // Квант времени для планировщика FreeRTOS
+        vTaskDelay(pdMS_TO_TICKS(10));
+    }
+}
+// Функция-обработчик (Callback) входящих MQTT команд от дашборда пользователя
+void mqttCallback(char* topic, byte* payload, unsigned int length) {
+    Serial.print("Получена команда из топика [");
+    Serial.print(topic);
+    Serial.print("]: ");
+    // Сборка массива байт в строку
+    String message = "";
+    for (int i = 0; i < length; i++) {
+        message += (char)payload[i];
+    }
+    Serial.println(message);
+
+    // Логика разбора топиков управления исполнительными механизмами
+    if (String(topic) == "vkr/smart_home/actuators/relay") {
+        if (message == "1") {
+            currentRelayState = true;
+            Serial.println("Действие: Включение силового реле.");
+        } else if (message == "0") {
+            currentRelayState = false;
+            Serial.println("Действие: Отключение силового реле.");
+        }
+    }
+    // Здесь добавляются обработчики для ШИМ-диммера и шагового дви-гателя
+}
+// Алгоритм неблокирующего восстановления сессии с сервером Mosquitto
+void reconnectMQTT() {
+    while (!client.connected()) {
+        Serial.print("Попытка логического подключения к MQTT броке-ру...");
+        // Генерация случайного ID клиента для исключения конфликтов на сервере
+        String clientId = "ESP32Client-" + String(random(0xffff), HEX);
+        // Попытка авторизации с логином и паролем
+        if (client.connect(clientId.c_str(), mqtt_user, mqtt_pass)) {
+            Serial.println("УСПЕШНО.");  
+            // Обязательная подписка на топики управления (QoS 1)
+            client.subscribe("vkr/smart_home/actuators/relay", 1);
+            client.subscribe("vkr/smart_home/actuators/dimmer", 1);
+            client.subscribe("vkr/smart_home/actuators/stepper", 1);
+        } else {
+            Serial.print("ОШИБКА, код состояния rc=");
+            Serial.print(client.state());
+            Serial.println(". Повтор через 5 секунд...");
+            vTaskDelay(pdMS_TO_TICKS(5000)); // Блокировка сетевого потока на 5 сек
+        }
+    }
+}
