@@ -1,0 +1,72 @@
+#include <AccelStepper.h>
+// Определение пинов управления исполнительными механизмами
+#define RELAY_PIN 26
+#define MOSFET_PWM_PIN 18
+#define IN1_STEPPER 13
+#define IN2_STEPPER 12
+#define IN3_STEPPER 14
+#define IN4_STEPPER 27
+// Инициализация объекта шагового двигателя в полушаговом режиме (8-шаговый паттерн)
+AccelStepper stepper(AccelStepper::HALF4WIRE, IN1_STEPPER, IN3_STEPPER, IN2_STEPPER, IN4_STEPPER);
+// Структура для имитации входящих сетевых команд управления
+struct ControlCommands {
+    bool relayState;
+    int dimmerValue;
+    long targetSteps;
+} incomingCmd;
+// Прототип потоковой задачи FreeRTOS
+void Task_ActuatorsControl(void *pvParameters);
+void setup() {
+    Serial.begin(115200);
+    // Настройка дискретного выхода реле
+    pinMode(RELAY_PIN, OUTPUT);
+    digitalWrite(RELAY_PIN, LOW); // Исходное состояние - выключено
+    // Настройка аппаратного ШИМ-контроллера LEDC для ESP32
+    ledcSetup(0, 5000, 8); // Канал 0, частота 5 кГц, разрешение 8 бит (0-255)
+    ledcAttachPin(MOSFET_PWM_PIN, 0); // Привязка GPIO18 к аппарат-ному каналу 0
+    ledcWrite(0, 0); // Исходная яркость - 0%
+    // Настройка параметров шагового двигателя
+    stepper.setMaxSpeed(800.0); // Максимальная скорость (шагов в секунду)
+    stepper.setAcceleration(400.0); // Ускорение (шагов на сек2)
+    // Имитация первоначальных команд (тестовый сценарий автоматиза-ции)
+    incomingCmd.relayState = true;
+    incomingCmd.dimmerValue = 128; // Яркость на 50%
+    incomingCmd.targetSteps = 2048; // Поворот вала на 180 градусов (половина оборота)
+    // Создание параллельной задачи управления на Ядре 1
+    xTaskCreatePinnedToCore(
+        Task_ActuatorsControl, // Функция задачи
+        "Actuators_Task", // Имя задачи
+        4096, // Выделенный стек (4 Кб)
+        NULL, // Параметры задачи
+        3, // Более высокий приоритет выполнения
+        NULL, // Дескриптор задачи
+        1 // Привязка к Ядру 1 (Core 1)
+    );
+    Serial.println("Система управления исполнительными механизмами запущена во FreeRTOS.");
+}
+void loop() {
+    // Поток loop свободен от блокирующих функций
+    vTaskDelay(pdMS_TO_TICKS(1000));
+}
+// Реализация неблокирующей задачи управления
+void Task_ActuatorsControl(void *pvParameters) {
+    (void) pvParameters;
+    for (;;) {
+        // 1. Управление дискретным реле
+        digitalWrite(RELAY_PIN, incomingCmd.relayState ? HIGH : LOW);
+        // 2. Управление аналоговой нагрузкой через ШИМ (LEDC)
+        ledcWrite(0, incomingCmd.dimmerValue);
+        // 3. Неблокирующее позиционирование шагового двигателя
+        if (stepper.distanceToGo() == 0) {
+            // Если двигатель достиг цели, имитируем реверс движения (для учебного теста)
+            vTaskDelay(pdMS_TO_TICKS(2000)); // Фиксация вала на 2 секунды перед реверсом
+            incomingCmd.targetSteps = -incomingCmd.targetSteps; // Меняем направление
+            stepper.moveTo(incomingCmd.targetSteps);
+            Serial.printf("Двигатель: запуск перемещения в позицию %ld шагов.\n", incomingCmd.targetSteps);
+        }
+        stepper.run();
+        // Минимальный квант задержки в 1 миллисекунду для предот-вращения 
+        // полной загрузки процессора и корректной работы планиров-щика FreeRTOS
+        vTaskDelay(pdMS_TO_TICKS(1));
+    }
+}
